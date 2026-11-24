@@ -9,16 +9,10 @@ from pathlib import Path
 from uuid import uuid4
 
 import modal
+from modal_common import with_nsys
 from modal_profile import PROJECT, REMOTE_PROJECT, image as benchmark_image, results_volume
 
-NSYS_VERSION = "2026.5.1.161"
-NSYS_DEB = "NsightSystems-linux-cli-public-2026.5.1.161-3889610.deb"
-NSYS_URL = "https://developer.download.nvidia.com/devtools/repos/ubuntu2204/amd64/" + NSYS_DEB
-image = benchmark_image.apt_install("curl", "ca-certificates").run_commands(
-    f"curl -fL --retry 3 {NSYS_URL} -o /tmp/nsys.deb",
-    "apt-get update && apt-get install -y --no-install-recommends /tmp/nsys.deb && rm /tmp/nsys.deb",
-    "nsys --version",
-).add_local_file(PROJECT / "modal_profile.py", "/root/modal_profile.py")
+image = with_nsys(benchmark_image).add_local_file(PROJECT / "modal_profile.py", "/root/modal_profile.py")
 app = modal.App("cs336-nsys")
 
 

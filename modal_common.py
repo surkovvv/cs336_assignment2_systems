@@ -33,6 +33,16 @@ def build_image():
 image = build_image()
 
 
+def with_nsys(benchmark_image: modal.Image) -> modal.Image:
+    package = "NsightSystems-linux-cli-public-2026.5.1.161-3889610.deb"
+    url = f"https://developer.download.nvidia.com/devtools/repos/ubuntu2204/amd64/{package}"
+    return benchmark_image.apt_install("curl", "ca-certificates").run_commands(
+        f"curl -fL --retry 3 {url} -o /tmp/nsys.deb",
+        "apt-get update && apt-get install -y --no-install-recommends /tmp/nsys.deb && rm /tmp/nsys.deb",
+        "nsys --version",
+    )
+
+
 def run_script(script: str):
     """Run a project-relative script, streaming stdout/stderr and raising on failure."""
     subprocess.run(

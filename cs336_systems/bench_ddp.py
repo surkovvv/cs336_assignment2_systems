@@ -1,13 +1,16 @@
+import argparse
+from contextlib import nullcontext
+
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from cs336_systems.ddp import NaiveDDP
+from cs336_systems.ddp import NaiveDDP, DDP
 from cs336_systems.bench_distributed import setup
 from cs336_basics.transformer import TransformerLM
 from cs336_basics.training_utils import AdamW, cross_entropy
 from timeit import default_timer as dt
-
+import logging
 
 gpt2_xl_config = {
     "vocab_size": 10000,
@@ -20,18 +23,20 @@ gpt2_xl_config = {
 }
 
 NUM_WARMUP_STEPS = 5
-NUM_BENCH_STEPS = 100
+NUM_BENCH_STEPS = 3 # 100
 BATCH_SIZE = 4
 USE_SYNC = True
 
 
-def bench_naive_ddp(rank: int, world_size: int):
+def bench_ddp(rank: int, world_size: int, implementation: str, steps: int):
     setup(rank, world_size)
     device = f"cuda:{rank}" if torch.cuda.is_available() else "cpu"
 
     # init
+    logging.basicConfig(level=logging.INFO)
     model = TransformerLM(**gpt2_xl_config).to(device)
-    ddp_model = NaiveDDP(model)
+    ddp_class = {"baseline": NaiveDDP, "overlap": DDP}[implementation]
+    ddp_model = ddp_class(model)
     optimizer = AdamW(ddp_model.parameters(), lr=0.1, betas=(0.9, 0.95), eps=1e-6, weight_decay=0.05)
 
     assert BATCH_SIZE % world_size == 0, 'BATCH SIZE SHOULD BE DEVIDED BY WORLD SIZE'
@@ -44,7 +49,7 @@ def bench_naive_ddp(rank: int, world_size: int):
         logits = ddp_model(input_data)
         loss = cross_entropy(logits, input_data)  # same size, for bench it's ok
         loss.backward()
-        ddp_model.finish_gradient_synchronization(optimizer)
+        ddp_model.finish_gradient_synchronization()
         optimizer.step()
 
     if torch.cuda.is_available():
@@ -54,19 +59,21 @@ def bench_naive_ddp(rank: int, world_size: int):
     e2e_times = []
     communication_times = []
 
-    for _ in range(NUM_BENCH_STEPS):
+    for _ in range(steps):
         # input_data = torch.randint(0, gpt2_xl_config['vocab_size'], (mini_batch_size, gpt2_xl_config['context_length']), device=device)
         start_time = dt()
         optimizer.zero_grad()
         logits = ddp_model(input_data)
         loss = cross_entropy(logits, input_data)  # same size, for bench it's ok(2)
-        loss.backward()
+        backward_range = torch.cuda.nvtx.range(f"rank {rank} / backward") if device != "cpu" else nullcontext()
+        with backward_range:
+            loss.backward()
 
         if USE_SYNC and torch.cuda.is_available():
             torch.cuda.synchronize(device)
 
         time_before_communication = dt()
-        ddp_model.finish_gradient_synchronization(optimizer)
+        ddp_model.finish_gradient_synchronization()
 
         if USE_SYNC and torch.cuda.is_available():
             torch.cuda.synchronize(device)
@@ -99,5 +106,12 @@ def bench_naive_ddp(rank: int, world_size: int):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--implementation", choices=("baseline", "overlap"), default="overlap")
+    parser.add_argument("--steps", type=int, default=NUM_BENCH_STEPS)
+    args = parser.parse_args()
+    if args.steps < 1:
+        parser.error("--steps must be positive")
+
     world_size = 2
-    mp.spawn(bench_naive_ddp, args=(world_size, ), nprocs=world_size)
+    mp.spawn(bench_ddp, args=(world_size, args.implementation, args.steps), nprocs=world_size)
