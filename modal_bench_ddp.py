@@ -4,6 +4,7 @@ From assignment2-systems:
     uvx modal run modal_bench_ddp.py --gpu H200 --nsight
 
 Use --implementation baseline or --implementation overlap to select one mode.
+Use --use-optimizer-sharding to shard the optimizer state.
 """
 
 import shutil
@@ -38,23 +39,26 @@ def print_gpu_info():
     subprocess.run(["nvidia-smi", "topo", "-m"], check=False)
 
 
-def benchmark_command(implementation: str) -> list[str]:
-    return [
+def benchmark_command(implementation: str, use_optimizer_sharding: bool = False) -> list[str]:
+    command = [
         str(REMOTE_PROJECT / ".venv/bin/python"), "-u", "-m", "cs336_systems.bench_ddp",
         "--implementation", implementation,
     ]
+    if use_optimizer_sharding:
+        command.append("--use_optimizer_sharding")
+    return command
 
 
 @app.function(image=image, gpu=f"{DEFAULT_GPU}:{WORLD_SIZE}", cpu=4, memory=32768,
               timeout=1800, scaledown_window=2, max_containers=1)
-def run(implementation: str = "overlap"):
+def run(implementation: str = "overlap", use_optimizer_sharding: bool = False):
     print_gpu_info()
-    subprocess.run(benchmark_command(implementation), cwd=REMOTE_PROJECT, check=True)
+    subprocess.run(benchmark_command(implementation, use_optimizer_sharding), cwd=REMOTE_PROJECT, check=True)
 
 
 @app.function(image=with_nsys(image), gpu=f"{DEFAULT_GPU}:{WORLD_SIZE}", cpu=4, memory=32768,
               timeout=1800, scaledown_window=2, max_containers=1, volumes={"/results": results_volume})
-def profile(implementations: tuple[str, ...], run_id: str):
+def profile(implementations: tuple[str, ...], run_id: str, use_optimizer_sharding: bool = False):
     print_gpu_info()
     destination = Path("/results") / run_id
     destination.mkdir(exist_ok=False)
@@ -65,7 +69,7 @@ def profile(implementations: tuple[str, ...], run_id: str):
             subprocess.run([
                 "nsys", "profile", "--trace=cuda-sw,nvtx", "--cuda-trace-scope=process-tree",
                 "--sample=none", "--cpuctxsw=none", "--export=sqlite", "--output", str(prefix),
-                "--", *benchmark_command(implementation), "--steps", "1",
+                "--", *benchmark_command(implementation, use_optimizer_sharding), "--steps", "1",
             ], cwd=REMOTE_PROJECT, check=True)
 
             report = prefix.with_suffix(".nsys-rep")
@@ -82,7 +86,7 @@ def profile(implementations: tuple[str, ...], run_id: str):
 
 
 @app.local_entrypoint()
-def main(gpu: str = DEFAULT_GPU, nsight: bool = False, implementation: str = ""):
+def main(gpu: str = DEFAULT_GPU, nsight: bool = False, implementation: str = "", use_optimizer_sharding: bool = False):
     gpu = gpu.strip().upper()
     if not gpu or ":" in gpu or "," in gpu:
         raise ValueError("--gpu takes one GPU model, for example H100")
@@ -91,14 +95,14 @@ def main(gpu: str = DEFAULT_GPU, nsight: bool = False, implementation: str = "")
 
     gpu_request = f"{gpu}:{WORLD_SIZE}"
     if not nsight:
-        run.with_options(gpu=gpu_request).remote(implementation or "overlap")
+        run.with_options(gpu=gpu_request).remote(implementation or "overlap", use_optimizer_sharding=use_optimizer_sharding)
         return
 
     selected = (implementation,) if implementation else IMPLEMENTATIONS
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-ddp-" + uuid4().hex[:8]
     output = PROJECT / "benches/nsys_runs" / run_id
     print(f"Nsight reports: {output}\nVolume: {VOLUME_NAME}/{run_id}", flush=True)
-    profile.with_options(gpu=gpu_request).remote(selected, run_id)
+    profile.with_options(gpu=gpu_request).remote(selected, run_id, use_optimizer_sharding=use_optimizer_sharding)
 
     output.mkdir(parents=True, exist_ok=False)
     for mode in selected:
